@@ -309,11 +309,21 @@ pub struct TxContext<'a> {
     /// KIP-21 sequencing commitments (block hash → `accepted_id_merkle_root`) served to
     /// `OpChainblockSeqCommit` when the built transaction is executed locally.
     pub seq_commits: std::collections::BTreeMap<kaspa_consensus_core::Hash, kaspa_consensus_core::Hash>,
+    /// Stand-ins for `TxBuilder::build_raw`: when an observed member of the named actor is absent from the
+    /// transaction, its witness is formed from this state and UTXO entry (`TxBuilder::covenant_utxo`) instead, so the compiled script, not this builder,
+    /// refuses the transaction. `actor` is the bare actor name (`Vault`), matched against the declared observed actor.
+    pub stand_ins: Vec<(String, std::collections::BTreeMap<String, ArtifactValue>, kaspa_consensus_core::tx::UtxoEntry)>,
 }
 
 impl<'a> TxContext<'a> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A stand-in observed member for `build_raw` (see `stand_ins`).
+    pub fn stand_in(mut self, actor: impl Into<String>, state: std::collections::BTreeMap<String, ArtifactValue>, utxo: kaspa_consensus_core::tx::UtxoEntry) -> Self {
+        self.stand_ins.push((actor.into(), state, utxo));
+        self
     }
 
     /// Set the transaction lock time.
