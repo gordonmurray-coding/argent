@@ -11,6 +11,7 @@ use kaspa_consensus_core::{
     hashing::covenant_id as rk_hashing,
     subnets::SubnetworkId,
     tx::{CovenantBinding, MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutput},
+    tx::UtxoEntry,
 };
 use kaspa_txscript::{pay_to_script_hash_script, pay_to_script_hash_signature_script_with_flags};
 use silverscript_abi::encode_entry_sig_script;
@@ -88,6 +89,7 @@ struct ResolveContext<'artifact, 'context, 'args> {
     subnetwork_id: SubnetworkId,
     gas: u64,
     payload: &'context [u8],
+    stand_ins: &'context [(String, BTreeMap<String, ArtifactValue>, UtxoEntry)],
 }
 
 enum ResolveInput<'artifact, 'context, 'args> {
@@ -315,6 +317,7 @@ impl<'artifact> TxBuilder<'artifact> {
             subnetwork_id: context.subnetwork_id,
             gas: context.gas,
             payload: &context.payload,
+            stand_ins: &context.stand_ins,
         })
     }
 
@@ -440,6 +443,7 @@ impl<'artifact> TxBuilder<'artifact> {
         &self,
         context: &mut ResolveContext<'artifact, '_, '_>,
         unsigned: &MutableTransaction<Transaction>,
+        lenient: bool,
     ) -> BuilderResult<()> {
         for input_index in 0..context.inputs.len() {
             let ResolveInput::Actor(input) = &context.inputs[input_index] else {
@@ -451,7 +455,7 @@ impl<'artifact> TxBuilder<'artifact> {
 
             for observe in &input.artifact_entry.observes {
                 let covenant_id = observed_covenant_id(input.source, args, observe)?;
-                let observation = resolve_observation(context, unsigned, observe, covenant_id)?;
+                let observation = resolve_observation(context, unsigned, observe, covenant_id, lenient)?;
                 observations.insert(observe.name.clone(), observation);
             }
 
@@ -726,12 +730,28 @@ impl<'artifact> TxBuilder<'artifact> {
     /// compiler-generated witness arguments. Unused static output-template bytes
     /// are omitted when no other declared use needs them. ABI positions are unchanged.
     pub fn build(&self, context: &TxContext<'_>) -> BuilderResult<Transaction> {
+        self.build_inner(context, false).map(|(tx, _)| tx)
+    }
+
+    /// Build without the builder's shape checks and without executing: the transaction a third party could assemble
+    /// by hand from each entry's honest witness. Leader input counts are not validated, and an observed covenant group
+    /// with more members than the entry declares is paired positionally with its first members (exactly what the
+    /// compiled script's `OpCovInputIdx(group, k)` lookups do), instead of being refused. Fewer members than declared
+    /// still fails, since no witness exists for the missing one. The caller runs the engine over the result. For
+    /// tests that must show a refusal comes from a script and not from this builder.
+    pub fn build_raw(&self, context: &TxContext<'_>) -> BuilderResult<(Transaction, Vec<UtxoEntry>)> {
+        self.build_inner(context, true)
+    }
+
+    fn build_inner(&self, context: &TxContext<'_>, raw: bool) -> BuilderResult<(Transaction, Vec<UtxoEntry>)> {
         let seq_commits = MapSeqCommitAccessor(context.seq_commits.clone());
         let mut context = self.bind_context(context)?;
         let unsigned = self.unsigned_transaction(&context)?;
-        self.validate_leader_actor_input_counts(&context)?;
+        if !raw {
+            self.validate_leader_actor_input_counts(&context)?;
+        }
         self.resolve_context_args(&mut context, &unsigned)?;
-        self.resolve_context_observations(&mut context, &unsigned)?;
+        self.resolve_context_observations(&mut context, &unsigned, raw)?;
         self.resolve_context_spawns(&mut context)?;
         self.resolve_context_hidden_args(&mut context)?;
         let mut signature_scripts = Vec::with_capacity(context.inputs.len());
@@ -776,10 +796,13 @@ impl<'artifact> TxBuilder<'artifact> {
         for (input, signature_script) in transaction.inputs.iter_mut().zip(signature_scripts) {
             input.signature_script = signature_script;
         }
-        let entries =
+        let entries: Vec<UtxoEntry> =
             unsigned.entries.into_iter().map(|entry| entry.expect("context transaction inputs always carry UTXO entries")).collect();
-        execute_transaction_with_covenants_with_seq_commits(&mut transaction, entries, Some(&seq_commits))?;
-        Ok(transaction)
+        if raw {
+            return Ok((transaction, entries));
+        }
+        execute_transaction_with_covenants_with_seq_commits(&mut transaction, entries.clone(), Some(&seq_commits))?;
+        Ok((transaction, entries))
     }
 }
 
@@ -871,21 +894,81 @@ fn resolve_observation(
     unsigned: &MutableTransaction<Transaction>,
     observe: &ObserveArtifact,
     covenant_id: Hash,
+    lenient: bool,
 ) -> BuilderResult<ObservedCovenantContext> {
-    let matching_inputs = matching_observed_inputs(context, covenant_id);
-    let input_range_len = observed_range_len(&observe.name, Side::In, &observe.inputs, matching_inputs.len())?;
+    let mut matching_inputs = matching_observed_inputs(context, covenant_id);
     let matching_outputs = matching_observed_outputs(unsigned, covenant_id);
-    let output_range_len = observed_range_len(&observe.name, Side::Out, &observe.outputs, matching_outputs.len())?;
+    if !lenient {
+        let input_range_len = observed_range_len(&observe.name, Side::In, &observe.inputs, matching_inputs.len())?;
+        let output_range_len = observed_range_len(&observe.name, Side::Out, &observe.outputs, matching_outputs.len())?;
+        let mut app = None;
+        let inputs = resolve_observed_members(&observe.inputs, matching_inputs, input_range_len, |declaration, index| {
+            resolve_observed_input(&observe.name, declaration, index, &context.inputs[index], &mut app)
+        })?;
+        let outputs = resolve_observed_members(&observe.outputs, matching_outputs, output_range_len, |declaration, index| {
+            resolve_observed_output(&observe.name, declaration, index, &context.outputs[index], &mut app)
+        })?;
+        return Ok(ObservedCovenantContext { app, inputs, outputs });
+    }
 
+    // raw build: no count checks. A group with fewer members than declared (none, typically: the box is absent or
+    // under another covenant id) takes a stand-in input of the declared actor kind if the transaction has one; an
+    // over-full group is paired positionally with its first members, exactly what the compiled script's
+    // OpCovInputIdx(group, k) lookups do; a declaration still without a member gets a synthetic one (a
+    // TxContext::stand_in, or an empty state and a placeholder UTXO). The compiled script then fails its own lookup.
+    let singletons_in = observe.inputs.iter().filter(|declaration| declaration.cardinality.is_one()).count();
+    if matching_inputs.len() < singletons_in {
+        for declaration in observe.inputs.iter().filter(|declaration| declaration.cardinality.is_one()).skip(matching_inputs.len()) {
+            let stand_in = context.inputs.iter().enumerate().find(|(index, candidate)| {
+                !matching_inputs.contains(index)
+                    && matches!((candidate, &declaration.target), (ResolveInput::Actor(c), ActorTargetArtifact::StaticActor { actor, .. }) if *actor == c.source.actor.actor)
+            });
+            match stand_in {
+                Some((index, _)) => matching_inputs.push(index),
+                None => break,
+            }
+        }
+    }
+    let input_range_len = lenient_range_len(&observe.inputs, matching_inputs.len());
+    let output_range_len = lenient_range_len(&observe.outputs, matching_outputs.len());
     let mut app = None;
-    let inputs = resolve_observed_members(&observe.inputs, matching_inputs, input_range_len, |declaration, index| {
+    let mut inputs = resolve_observed_members(&observe.inputs, matching_inputs, input_range_len, |declaration, index| {
         resolve_observed_input(&observe.name, declaration, index, &context.inputs[index], &mut app)
     })?;
-    let outputs = resolve_observed_members(&observe.outputs, matching_outputs, output_range_len, |declaration, index| {
+    let mut outputs = resolve_observed_members(&observe.outputs, matching_outputs, output_range_len, |declaration, index| {
         resolve_observed_output(&observe.name, declaration, index, &context.outputs[index], &mut app)
     })?;
-
+    for declaration in observe.inputs.iter().filter(|declaration| declaration.cardinality.is_one()) {
+        if inputs.get(&declaration.name).is_some_and(|members| !members.is_empty()) {
+            continue;
+        }
+        let ActorTargetArtifact::StaticActor { app: declared_app, actor } = &declaration.target else { continue };
+        merge_observed_app(&observe.name, &mut app, &artifact_app_alias(declared_app))?;
+        let (state, utxo) = context
+            .stand_ins
+            .iter()
+            .find(|(a, _, _)| a == actor)
+            .map(|(_, s, u)| (s.clone(), u.clone()))
+            .unwrap_or((BTreeMap::new(), UtxoEntry::new(0, ScriptPublicKey::default(), 0, false, Some(covenant_id))));
+        inputs.insert(declaration.name.clone(), vec![ObservedInput { actor: actor.clone(), state, utxo }]);
+    }
+    for declaration in observe.outputs.iter().filter(|declaration| declaration.cardinality.is_one()) {
+        if outputs.get(&declaration.name).is_some_and(|members| !members.is_empty()) {
+            continue;
+        }
+        let ActorTargetArtifact::StaticActor { app: declared_app, actor } = &declaration.target else { continue };
+        merge_observed_app(&observe.name, &mut app, &artifact_app_alias(declared_app))?;
+        let state = context.stand_ins.iter().find(|(a, _, _)| a == actor).map(|(_, s, _)| s.clone()).unwrap_or_default();
+        outputs.insert(declaration.name.clone(), vec![ObservedOutput { actor: actor.clone(), state }]);
+    }
     Ok(ObservedCovenantContext { app, inputs, outputs })
+}
+
+/// Raw-build range share: what the matching members leave after the singletons, capped at the range's maximum.
+fn lenient_range_len(declarations: &[ObservedActorArtifact], found: usize) -> usize {
+    let Some(range) = declarations.iter().find(|declaration| !declaration.cardinality.is_one()) else { return 0 };
+    let (_, maximum) = cardinality_bounds(range.cardinality).expect("checked observed cardinality");
+    found.saturating_sub(declarations.len() - 1).min(maximum)
 }
 
 fn resolve_observed_members<T>(
