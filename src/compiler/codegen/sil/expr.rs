@@ -80,7 +80,6 @@ struct EntryCoSpentAstLowerer<'c, 'n, 'm, 'src> {
 pub(super) fn sil_builtin_name(name: &str) -> &str {
     match name {
         "r0_g16_verify" => "r0.g16.verify",
-        "r0_succinct_verify" => "r0.succinct.verify",
         other => other,
     }
 }
